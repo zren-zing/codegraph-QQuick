@@ -19,7 +19,12 @@ describe('FrameworkResolver.extract interface', () => {
   });
 });
 
-import { getApplicableFrameworks } from '../src/resolution/frameworks';
+import {
+  getApplicableFrameworks,
+  getFrameworkResolver,
+  qtResolver,
+} from '../src/resolution/frameworks';
+import * as frameworkResolvers from '../src/resolution/frameworks';
 import type { FrameworkResolver } from '../src/resolution/types';
 
 describe('getApplicableFrameworks', () => {
@@ -35,6 +40,28 @@ describe('getApplicableFrameworks', () => {
   it('returns anyFw-only when language has no matches', () => {
     const result = getApplicableFrameworks([pyFw, jsFw, anyFw], 'rust');
     expect(result.map(r => r.name)).toEqual(['any']);
+  });
+});
+
+describe('Qt framework resolver public identity', () => {
+  it('registers qt as the only public resolver name', () => {
+    expect(qtResolver.name).toBe('qt');
+    expect(getFrameworkResolver('qt')).toBe(qtResolver);
+    expect(getFrameworkResolver('qml-qt')).toBeUndefined();
+    expect('qmlQtResolver' in frameworkResolvers).toBe(false);
+  });
+
+  it('keeps the Qt .ui no-op extraction hook reachable through XML files', () => {
+    expect(qtResolver.languages).toContain('xml');
+    expect(getApplicableFrameworks([qtResolver], 'xml')).toEqual([qtResolver]);
+    expect(qtResolver.extract?.('forms/MainWindow.ui', '<ui version="4.0" />')).toEqual({ nodes: [], references: [] });
+  });
+
+  it('routes Qt framework extraction to C and C++ files for Widgets support', () => {
+    expect(qtResolver.languages).toContain('cpp');
+    expect(qtResolver.languages).toContain('c');
+    expect(getApplicableFrameworks([qtResolver], 'cpp')).toEqual([qtResolver]);
+    expect(getApplicableFrameworks([qtResolver], 'c')).toEqual([qtResolver]);
   });
 });
 

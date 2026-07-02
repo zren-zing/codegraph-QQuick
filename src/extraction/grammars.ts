@@ -39,7 +39,18 @@ const WASM_GRAMMAR_FILES: Record<GrammarLanguage, string> = {
   r: 'tree-sitter-r.wasm',
   luau: 'tree-sitter-luau.wasm',
   objc: 'tree-sitter-objc.wasm',
+  qml: 'tree-sitter-qmljs.wasm',
 };
+
+const VENDORED_WASM_GRAMMAR_LANGUAGES = new Set<GrammarLanguage>([
+  'csharp',
+  'lua',
+  'luau',
+  'pascal',
+  'qml',
+  'r',
+  'scala',
+]);
 
 /**
  * File extension to Language mapping
@@ -108,9 +119,13 @@ export const EXTENSION_MAP: Record<string, Language> = {
   '.luau': 'luau',
   '.m': 'objc',
   '.mm': 'objc',
+  '.qml': 'qml',
   // XML: file-level tracking; the MyBatis extractor matches `<mapper namespace="...">`
   // shape and emits SQL-statement nodes (other XML returns empty).
   '.xml': 'xml',
+  // Qt Designer forms are XML and are consumed by the Qt Widgets resolver for
+  // auto-connect slot synthesis.
+  '.ui': 'xml',
   // Spring config: `application.properties` / `application-*.properties`. Same
   // shape as the `.yml` variants — the YAML/properties extractor emits one node
   // per leaf key, and the Spring resolver links `@Value("${k}")` references.
@@ -127,12 +142,22 @@ export const EXTENSION_MAP: Record<string, Language> = {
  * to the built-ins. Omitting it is byte-identical to the zero-config behavior.
  */
 export function isSourceFile(filePath: string, overrides?: Record<string, Language>): boolean {
+  if (isQmlDirFile(filePath)) return true; // QML module metadata is extensionless
   if (isPlayRoutesFile(filePath)) return true; // Play `conf/routes` is extensionless
   if (isShopifyLiquidJson(filePath)) return true; // Shopify OS 2.0 JSON templates / section groups
   const dot = filePath.lastIndexOf('.');
   if (dot < 0) return false;
   const ext = filePath.slice(dot).toLowerCase();
   return ext in EXTENSION_MAP || (!!overrides && ext in overrides);
+}
+
+export function isQmlFile(filePath: string): boolean {
+  const dot = filePath.lastIndexOf('.');
+  return dot >= 0 && filePath.slice(dot).toLowerCase() === '.qml';
+}
+
+export function isQmlDirFile(filePath: string): boolean {
+  return filePath.replace(/\\/g, '/').split('/').pop() === 'qmldir';
 }
 
 /**
@@ -220,9 +245,10 @@ export async function loadGrammarsForLanguages(languages: Language[]): Promise<v
       // build (ABI 13) has no primary-constructor support and parses
       // `class Foo(...)` as an ERROR that swallows the whole class (#237); we
       // vendor the upstream ABI-15 tree-sitter-c-sharp 0.23.5 wasm, which parses
-      // primary constructors natively.
-      const wasmPath = (lang === 'pascal' || lang === 'scala' || lang === 'lua' || lang === 'luau' || lang === 'csharp' || lang === 'r')
-        ? path.join(__dirname, 'wasm', wasmFile)
+      // primary constructors natively. QML is not available in tree-sitter-wasms,
+      // so it follows the same vendored-asset path.
+      const wasmPath = VENDORED_WASM_GRAMMAR_LANGUAGES.has(lang)
+          ? path.join(__dirname, 'wasm', wasmFile)
         : require.resolve(`tree-sitter-wasms/out/${wasmFile}`);
       const language = await WasmLanguage.load(wasmPath);
       languageCache.set(lang, language);
@@ -278,6 +304,7 @@ export function getParser(language: Language): Parser | null {
  * `EXTENSION_MAP`. Omitting it is byte-identical to the zero-config behavior.
  */
 export function detectLanguage(filePath: string, source?: string, overrides?: Record<string, Language>): Language {
+  if (isQmlDirFile(filePath)) return 'yaml';
   // Play `conf/routes` has no grammar — route through the no-symbol path; the
   // Play framework resolver extracts route nodes from it.
   if (isPlayRoutesFile(filePath)) return 'yaml';
@@ -432,6 +459,7 @@ export function getLanguageDisplayName(language: Language): string {
     lua: 'Lua',
     luau: 'Luau',
     objc: 'Objective-C',
+    qml: 'QML',
     yaml: 'YAML',
     twig: 'Twig',
     xml: 'XML',

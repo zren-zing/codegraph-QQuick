@@ -26,6 +26,7 @@ import { loadWorkspacePackages, type WorkspacePackages } from './workspace-packa
 import { logDebug } from '../errors';
 import type { ReExport } from './types';
 import { LRUCache } from './lru-cache';
+import { clearQtCppMetaCaches } from './frameworks/qt/cpp-meta';
 
 /** Node kinds that can declare supertypes (extends/implements). */
 const SUPERTYPE_BEARING_KINDS = new Set<Node['kind']>([
@@ -326,6 +327,7 @@ export class ReferenceResolver {
     this.knownNames = null;
     this.knownFiles = null;
     this.cachesWarmed = false;
+    clearQtCppMetaCaches(this.context);
   }
 
   /**
@@ -673,7 +675,7 @@ export class ReferenceResolver {
     if (
       !this.hasAnyPossibleMatch(ref.referenceName) &&
       !this.matchesAnyImport(ref) &&
-      !this.frameworks.some((f) => f.claimsReference?.(ref.referenceName))
+      !this.frameworks.some((f) => f.claimsReference?.(ref.referenceName, ref))
     ) {
       return null;
     }
@@ -715,6 +717,8 @@ export class ReferenceResolver {
       if (razorResult) return razorResult;
     }
 
+    const qmlResult = this.resolveQmlReference(ref);
+
     const candidates: ResolvedRef[] = [];
 
     // Strategy 1: Try framework-specific resolution. Cross-language bridges
@@ -728,6 +732,14 @@ export class ReferenceResolver {
         if (result.confidence >= 0.9) return result; // High confidence, return immediately
         candidates.push(result);
       }
+    }
+
+    if (qmlResult) {
+      // Low-confidence QML same-file fallbacks must not steal explicit Qt/C++
+      // bridge calls. Keep them as normal candidates so imported or bridge
+      // evidence can still win later in the resolver chain.
+      if (qmlResult.confidence >= 0.9) return qmlResult;
+      candidates.push(qmlResult);
     }
 
     // Strategy 2: Try import-based resolution
@@ -862,6 +874,19 @@ export class ReferenceResolver {
   }
 
   /**
+   * Best-effort dynamic-edge synthesis for callback and Qt connect patterns.
+   * Runs after base resolution has persisted edges.
+   */
+  synthesizeCallbackEdges(onProgress?: () => void): number {
+    try {
+      this.queries.deleteSynthesizedEdges();
+      return synthesizeCallbackEdges(this.queries, this.context, onProgress);
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
    * Second resolution pass for chained static-factory / fluent calls whose
    * chained method is defined on a SUPERTYPE the receiver's type conforms to —
    * a protocol-extension / inherited / default-interface method (#750). The
@@ -930,7 +955,9 @@ export class ReferenceResolver {
       const batch = this.queries.getUnresolvedReferencesBatch(0, batchSize);
       if (batch.length === 0) break;
 
-      const result = this.resolveAll(batch);
+      const result = this.resolveAll(batch, (batchCurrent) => {
+        onProgress?.(processed + batchCurrent, total);
+      });
 
       // Persist edges immediately
       const edges = this.createEdges(result.resolved);
@@ -976,10 +1003,6 @@ export class ReferenceResolver {
 
       // If nothing was resolved or removed in this batch, we'd loop forever
       // on the same rows. Break to avoid infinite loop.
-      if (result.resolved.length === 0 && result.unresolved.length === batch.length) {
-        break;
-      }
-
       // Non-progress guard (defense-in-depth). Because we re-read from offset 0
       // each pass, the unresolved_refs table MUST shrink every iteration — both
       // resolved and unresolved refs are deleted above. If it didn't shrink, a
@@ -993,15 +1016,9 @@ export class ReferenceResolver {
       prevRemaining = remaining;
     }
 
-    // Dynamic-edge synthesis: now that all base `calls` edges are persisted,
-    // synthesize observer/callback dispatch edges (dispatcher → registered
-    // callbacks) that static parsing leaves out. Best-effort — never fail the
-    // index on it. See docs/design/callback-edge-synthesis.md.
-    try {
-      aggregateStats.byMethod['callback-synthesis'] = synthesizeCallbackEdges(this.queries, this.context);
-    } catch {
-      // synthesis is additive and optional; ignore failures
-    }
+    aggregateStats.byMethod['callback-synthesis'] = this.synthesizeCallbackEdges(
+      () => onProgress?.(processed, total)
+    );
 
     return {
       resolved: [],
@@ -1355,10 +1372,117 @@ export class ReferenceResolver {
     return edges.length;
   }
 
+  private normalizeProjectPath(filePath: string): string {
+    return filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  }
+
+  private dirname(filePath: string): string {
+    const normalized = this.normalizeProjectPath(filePath);
+    const slash = normalized.lastIndexOf('/');
+    return slash >= 0 ? normalized.slice(0, slash) : '';
+  }
+
+  private basename(filePath: string): string {
+    const normalized = this.normalizeProjectPath(filePath);
+    const slash = normalized.lastIndexOf('/');
+    return slash >= 0 ? normalized.slice(slash + 1) : normalized;
+  }
+
+  private isTopLevelQmlComponentDefinition(node: Node, name?: string): boolean {
+    if (node.language !== 'qml' || node.kind !== 'component') return false;
+    if (name && node.name !== name) return false;
+    if (node.qualifiedName !== node.name) return false;
+    return this.basename(node.filePath) === `${node.name}.qml`;
+  }
+
+  private getQmlLocalImportDirs(filePath: string): Set<string> {
+    const fromDir = this.dirname(filePath);
+    const dirs = new Set<string>([fromDir]);
+    const source = this.context.readFile(filePath);
+    if (!source) return dirs;
+
+    for (const match of source.matchAll(/^\s*import\s+(?:"([^"]+)"|'([^']+)')/gm)) {
+      const spec = match[1] ?? match[2];
+      if (!spec || spec.endsWith('.js')) continue;
+      const joined = path.posix.normalize(fromDir ? `${fromDir}/${spec}` : spec);
+      dirs.add(joined === '.' ? '' : joined);
+    }
+
+    return dirs;
+  }
+
+  private isQmlComponentInScope(ref: UnresolvedRef, target: Node): boolean {
+    if (target.filePath === ref.filePath) return true;
+    const scopeDirs = this.getQmlLocalImportDirs(ref.filePath);
+    return scopeDirs.has(this.dirname(target.filePath));
+  }
+
+  private resolveQmlReference(ref: UnresolvedRef): ResolvedRef | null {
+    if (ref.language !== 'qml') return null;
+
+    if (ref.referenceKind === 'calls' && ref.referenceName.includes('.')) {
+      const methodName = ref.referenceName.slice(ref.referenceName.lastIndexOf('.') + 1);
+      if (!methodName) return null;
+      const sameFileCallable = this.context
+        .getNodesByName(methodName)
+        .find(
+          (node) =>
+            node.language === 'qml' &&
+            node.filePath === ref.filePath &&
+            (node.kind === 'function' || node.kind === 'method')
+        );
+      if (sameFileCallable) {
+        return {
+          original: ref,
+          targetNodeId: sameFileCallable.id,
+          confidence: 0.9,
+          resolvedBy: 'qualified-name',
+        };
+      }
+    }
+
+    if (
+      ref.referenceKind !== 'references' ||
+      !/^[A-Z][A-Za-z0-9_]*$/.test(ref.referenceName)
+    ) {
+      return null;
+    }
+
+    const candidates = this.context
+      .getNodesByName(ref.referenceName)
+      .filter((node) => this.isTopLevelQmlComponentDefinition(node, ref.referenceName))
+      .filter((node) => this.isQmlComponentInScope(ref, node));
+    if (candidates.length === 0) return null;
+
+    const fromDir = this.dirname(ref.filePath);
+    const sameDir = candidates.find((node) => this.dirname(node.filePath) === fromDir);
+    const target = sameDir ?? candidates[0]!;
+    return {
+      original: ref,
+      targetNodeId: target.id,
+      confidence: 0.95,
+      resolvedBy: 'import',
+    };
+  }
+
   private gateLanguage(result: ResolvedRef | null, ref: UnresolvedRef): ResolvedRef | null {
     if (!result) return result;
     const tgt = this.getLanguageFromNodeId(result.targetNodeId);
     if (!tgt || !ref.language) return result;
+    if (ref.language === 'qml' && ref.referenceKind === 'references' && tgt === 'qml') {
+      const targetNode = this.queries.getNodeById(result.targetNodeId);
+      if (
+        targetNode &&
+        targetNode.filePath !== ref.filePath &&
+        !(
+          this.isTopLevelQmlComponentDefinition(targetNode, ref.referenceName) &&
+          this.isQmlComponentInScope(ref, targetNode)
+        )
+      ) {
+        return null;
+      }
+    }
+    if (ref.language === 'qml' && ref.referenceKind === 'calls' && tgt === 'cpp') return null;
     if ((ref.referenceKind === 'references' || ref.referenceKind === 'function_ref') && !sameLanguageFamily(tgt, ref.language)) return null;
     if (ref.referenceKind === 'imports' && crossesKnownFamily(tgt, ref.language)) return null;
     return result;
@@ -1381,6 +1505,11 @@ export class ReferenceResolver {
     if (!result) return result;
     if (ref.referenceKind !== 'references' && ref.referenceKind !== 'imports') return result;
     const tgt = this.getLanguageFromNodeId(result.targetNodeId);
+    // QML/Qt bridge facts are explicit discoveries from QML bridge surfaces
+    // (qmlRegisterType/context properties/Q_PROPERTY). The allowance is based
+    // on source/target language plus framework provenance, not the resolver's
+    // public name. Widgets support must not use this path for QML refs.
+    if (ref.language === 'qml' && tgt === 'cpp' && result.resolvedBy === 'framework') return result;
     if (tgt && ref.language && crossesKnownFamily(tgt, ref.language)) return null;
     return result;
   }

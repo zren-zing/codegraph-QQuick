@@ -10,7 +10,17 @@ import * as path from 'path';
 import * as os from 'os';
 import { CodeGraph } from '../src';
 import { extractFromSource, scanDirectory, buildDefaultIgnore } from '../src/extraction';
-import { detectLanguage, isLanguageSupported, getSupportedLanguages, initGrammars, loadAllGrammars, isSourceFile } from '../src/extraction/grammars';
+import {
+  detectLanguage,
+  isLanguageSupported,
+  getSupportedLanguages,
+  initGrammars,
+  loadAllGrammars,
+  loadGrammarsForLanguages,
+  isSourceFile,
+  isGrammarLoaded,
+  getParser,
+} from '../src/extraction/grammars';
 import { normalizePath } from '../src/utils';
 
 beforeAll(async () => {
@@ -101,6 +111,17 @@ describe('Language Detection', () => {
     expect(detectLanguage('stdio.h', '#ifndef STDIO_H\nvoid printf();\n#endif\n')).toBe('c');
   });
 
+  it('should detect QML files', () => {
+    expect(detectLanguage('Main.qml')).toBe('qml');
+    expect(detectLanguage('src/app/qml/LoginPage.qml')).toBe('qml');
+    expect(isSourceFile('Main.qml')).toBe(true);
+  });
+
+  it('should track Qt Designer .ui files as XML inputs', () => {
+    expect(detectLanguage('forms/MainWindow.ui')).toBe('xml');
+    expect(isSourceFile('forms/MainWindow.ui')).toBe(true);
+  });
+
   it('should return unknown for unsupported extensions', () => {
     expect(detectLanguage('styles.css')).toBe('unknown');
     expect(detectLanguage('data.json')).toBe('unknown');
@@ -112,6 +133,7 @@ describe('Language Support', () => {
     expect(isLanguageSupported('typescript')).toBe(true);
     expect(isLanguageSupported('python')).toBe(true);
     expect(isLanguageSupported('go')).toBe(true);
+    expect(isLanguageSupported('qml')).toBe(true);
     expect(isLanguageSupported('unknown')).toBe(false);
   });
 
@@ -129,6 +151,490 @@ describe('Language Support', () => {
     expect(languages).toContain('swift');
     expect(languages).toContain('kotlin');
     expect(languages).toContain('dart');
+    expect(languages).toContain('qml');
+  });
+});
+
+describe('QML Language Wiring', () => {
+  it('loads the QML grammar', async () => {
+    await initGrammars();
+    await loadGrammarsForLanguages(['qml']);
+
+    expect(isGrammarLoaded('qml')).toBe(true);
+    expect(getParser('qml')).toBeTruthy();
+  });
+});
+
+describe('QML Extraction', () => {
+  it('extracts imports and nested object components', () => {
+    const result = extractFromSource(
+      'Main.qml',
+      [
+        'import QtQuick',
+        'import QtQuick.Controls 2.15',
+        '',
+        'ApplicationWindow {',
+        '  id: root',
+        '  Rectangle {',
+        '    id: panel',
+        '    Text { text: "Hello" }',
+        '  }',
+        '}',
+      ].join('\n')
+    );
+
+    expect(result.errors).toEqual([]);
+
+    const importNames = result.nodes.filter((n) => n.kind === 'import').map((n) => n.name);
+    expect(importNames).toContain('QtQuick');
+    expect(importNames).toContain('QtQuick.Controls');
+
+    const fileNode = result.nodes.find((n) => n.kind === 'file');
+    expect(fileNode).toBeDefined();
+    const importRefs = result.unresolvedReferences
+      .filter((ref) => ref.referenceKind === 'imports' && ref.fromNodeId === fileNode!.id)
+      .map((ref) => ref.referenceName);
+    expect(importRefs).toContain('QtQuick');
+    expect(importRefs).toContain('QtQuick.Controls');
+
+    const componentNodes = result.nodes.filter((n) => n.kind === 'component');
+    const componentNames = componentNodes.map((n) => n.name);
+    expect(componentNames).toContain('Main');
+    expect(componentNames).toContain('panel');
+    expect(componentNames.some((name) => name.startsWith('Text@'))).toBe(true);
+
+    const root = componentNodes.find((n) => n.name === 'Main');
+    const panel = componentNodes.find((n) => n.name === 'panel');
+    expect(root).toBeDefined();
+    expect(panel).toBeDefined();
+    expect(
+      result.edges.some(
+        (edge) => edge.kind === 'contains' && edge.source === root!.id && edge.target === panel!.id
+      )
+    ).toBe(true);
+  });
+
+  it('should extract QML ids, properties, signals, functions, handlers, and enums', () => {
+    const result = extractFromSource(
+      'Dashboard.qml',
+      [
+        'import QtQuick',
+        '',
+        'Item {',
+        '  id: root',
+        '  required property var viewModel',
+        '  readonly property string title: "Dashboard"',
+        '  property alias label: titleText.text',
+        '  signal accepted(string name)',
+        '  enum Mode { Light, Dark }',
+        '',
+        '  Component.onCompleted: initialize()',
+        '  onAccepted: initialize()',
+        '',
+        '  function initialize() {',
+        '    viewModel.load(title)',
+        '  }',
+        '',
+        '  Text { id: titleText; text: root.title }',
+        '}',
+      ].join('\n')
+    );
+
+    expect(result.errors).toEqual([]);
+
+    const symbols = result.nodes.map((node) => `${node.kind}:${node.name}`);
+    expect(symbols).toContain('variable:root');
+    expect(symbols).toContain('property:viewModel');
+    expect(symbols).toContain('property:title');
+    expect(symbols).toContain('property:label');
+    expect(symbols).toContain('method:accepted');
+    expect(symbols).toContain('method:Component.onCompleted');
+    expect(symbols).toContain('method:onAccepted');
+    expect(symbols).toContain('function:initialize');
+    expect(symbols).toContain('enum:Mode');
+    expect(symbols).toContain('enum_member:Light');
+    expect(symbols).toContain('enum_member:Dark');
+  });
+
+  it('should extract Connections handlers as method nodes', () => {
+    const result = extractFromSource(
+      'ConnectionsExample.qml',
+      [
+        'import QtQuick',
+        '',
+        'Item {',
+        '  id: root',
+        '  property var backend',
+        '  Connections {',
+        '    target: root.backend',
+        '    function onLoaded(value) { root.count = value }',
+        '  }',
+        '}',
+      ].join('\n')
+    );
+
+    expect(result.errors).toEqual([]);
+    const connections = result.nodes.find(
+      (node) => node.kind === 'component' && node.name.startsWith('Connections@')
+    );
+    expect(connections).toBeDefined();
+    const onLoaded = result.nodes.find((node) => node.kind === 'method' && node.name === 'onLoaded');
+    expect(onLoaded).toBeDefined();
+    expect(
+      result.unresolvedReferences.some(
+        (ref) =>
+          ref.fromNodeId === connections!.id &&
+          ref.referenceKind === 'references' &&
+          ref.referenceName === 'root.backend'
+      )
+    ).toBe(true);
+    expect(
+      result.unresolvedReferences.some(
+        (ref) =>
+          ref.fromNodeId === connections!.id &&
+          ref.referenceKind === 'references' &&
+          ref.referenceName === 'root'
+      )
+    ).toBe(true);
+  });
+
+  it('should extract static QML calls and references from bindings and handlers', () => {
+    const code = `
+import QtQuick
+import "utils.js" as Utils
+
+Item {
+  id: root
+  property int count: 1
+  property int nextCount: count
+  property string label: Utils.format(root.count)
+  property real size: Math.max(parent.width, Qt.dpiScale(2))
+
+  function submit() {
+    updateState(root.count)
+  }
+
+  function updateState(value) {
+    root.count = value
+  }
+
+  function inspect(value) {
+    const local = root.count
+    let other = local
+    return other
+  }
+
+  function runCallback(cb) {
+    cb()
+    const localFn = submit
+    localFn()
+  }
+
+  function outer() {
+    function inner() {
+      nestedCall(root.count)
+      const innerLocal = root.count
+      return innerLocal
+    }
+    inner()
+    return count
+  }
+
+  MouseArea {
+    onClicked: {
+      const handlerLocal = root.count
+      submit()
+      handlerLocal
+      mouse.accepted = true
+      event.accepted = false
+    }
+  }
+}
+`;
+    const result = extractFromSource('Interactions.qml', code);
+    const calls = result.unresolvedReferences.filter((r) => r.referenceKind === 'calls');
+    const refs = result.unresolvedReferences.filter((r) => r.referenceKind === 'references');
+    const callNames = calls.map((r) => r.referenceName);
+    const refNames = refs.map((r) => r.referenceName);
+
+    const label = result.nodes.find((node) => node.kind === 'property' && node.name === 'label');
+    const nextCount = result.nodes.find(
+      (node) => node.kind === 'property' && node.name === 'nextCount'
+    );
+    const submit = result.nodes.find((node) => node.kind === 'function' && node.name === 'submit');
+    const updateState = result.nodes.find(
+      (node) => node.kind === 'function' && node.name === 'updateState'
+    );
+    const inspect = result.nodes.find((node) => node.kind === 'function' && node.name === 'inspect');
+    const runCallback = result.nodes.find(
+      (node) => node.kind === 'function' && node.name === 'runCallback'
+    );
+    const outer = result.nodes.find((node) => node.kind === 'function' && node.name === 'outer');
+    const onClicked = result.nodes.find((node) => node.kind === 'method' && node.name === 'onClicked');
+
+    expect(label).toBeDefined();
+    expect(nextCount).toBeDefined();
+    expect(submit).toBeDefined();
+    expect(updateState).toBeDefined();
+    expect(inspect).toBeDefined();
+    expect(runCallback).toBeDefined();
+    expect(outer).toBeDefined();
+    expect(onClicked).toBeDefined();
+
+    expect(callNames).toContain('Utils.format');
+    expect(callNames).toContain('updateState');
+    expect(callNames).toContain('submit');
+    expect(refNames).toContain('Utils');
+    expect(refNames).toContain('root');
+    expect(refNames).toContain('root.count');
+    expect(refNames).toContain('count');
+    expect(refs).toContainEqual(expect.objectContaining({
+      fromNodeId: nextCount!.id,
+      referenceName: 'count',
+    }));
+    expect(calls).toContainEqual(expect.objectContaining({
+      fromNodeId: label!.id,
+      referenceName: 'Utils.format',
+    }));
+    expect(refs).toContainEqual(expect.objectContaining({
+      fromNodeId: label!.id,
+      referenceName: 'root.count',
+    }));
+    expect(calls).toContainEqual(expect.objectContaining({
+      fromNodeId: submit!.id,
+      referenceName: 'updateState',
+    }));
+    expect(refs).toContainEqual(expect.objectContaining({
+      fromNodeId: submit!.id,
+      referenceName: 'root.count',
+    }));
+    expect(refs).toContainEqual(expect.objectContaining({
+      fromNodeId: updateState!.id,
+      referenceName: 'root.count',
+    }));
+    expect(refs).toContainEqual(expect.objectContaining({
+      fromNodeId: inspect!.id,
+      referenceName: 'root.count',
+    }));
+    expect(refs).toContainEqual(expect.objectContaining({
+      fromNodeId: outer!.id,
+      referenceName: 'count',
+    }));
+    expect(calls).toContainEqual(expect.objectContaining({
+      fromNodeId: onClicked!.id,
+      referenceName: 'submit',
+    }));
+    expect(refs).toContainEqual(expect.objectContaining({
+      fromNodeId: onClicked!.id,
+      referenceName: 'root.count',
+    }));
+    expect(calls).not.toContainEqual(expect.objectContaining({
+      fromNodeId: outer!.id,
+      referenceName: 'nestedCall',
+    }));
+    expect(callNames).not.toContain('cb');
+    expect(callNames).not.toContain('localFn');
+    expect(callNames).not.toContain('inner');
+    expect(refNames).not.toContain('value');
+    expect(refNames).not.toContain('local');
+    expect(refNames).not.toContain('other');
+    expect(refNames).not.toContain('localFn');
+    expect(refNames).not.toContain('handlerLocal');
+    expect(refNames).not.toContain('innerLocal');
+
+    for (const skippedRoot of ['Qt', 'Math', 'parent', 'mouse', 'event']) {
+      expect(callNames.some((name) => name === skippedRoot || name.startsWith(`${skippedRoot}.`))).toBe(false);
+      expect(refNames.some((name) => name === skippedRoot || name.startsWith(`${skippedRoot}.`))).toBe(false);
+    }
+  });
+
+  it('should preserve object-valued generic binding traversal', () => {
+    const result = extractFromSource(
+      'States.qml',
+      [
+        'import QtQuick',
+        '',
+        'Item {',
+        '  id: root',
+        '  background: Rectangle { id: bg }',
+        '  states: [',
+        '    State { name: "busy" }',
+        '  ]',
+        '}',
+      ].join('\n')
+    );
+
+    expect(result.errors).toEqual([]);
+    const root = result.nodes.find((node) => node.kind === 'component' && node.name === 'States');
+    const bg = result.nodes.find((node) => node.kind === 'component' && node.name === 'bg');
+    const state = result.nodes.find(
+      (node) => node.kind === 'component' && node.name.startsWith('State@')
+    );
+    expect(root).toBeDefined();
+    expect(bg).toBeDefined();
+    expect(state).toBeDefined();
+    expect(
+      result.edges.some(
+        (edge) => edge.kind === 'contains' && edge.source === root!.id && edge.target === bg!.id
+      )
+    ).toBe(true);
+    expect(
+      result.edges.some(
+        (edge) =>
+          edge.kind === 'contains' && edge.source === root!.id && edge.target === state!.id
+      )
+    ).toBe(true);
+  });
+
+  it('should cover additional base syntax: alias, attached properties, object arrays, JS imports, pragmas, and inline components', () => {
+    const code = `
+pragma Singleton
+import QtQuick
+import QtQuick.Layouts
+import "utils.js" as Utils
+
+component PrimaryButton : Rectangle {
+  id: primaryButton
+  property alias label: labelText.text
+  Layout.fillWidth: true
+  Text { id: labelText; text: Utils.format("OK") }
+}
+
+Item {
+  id: root
+  PrimaryButton { id: actionButton }
+  property list<Item> items
+  states: [ State { name: "busy" } ]
+  transitions: [ Transition {} ]
+}
+`;
+    const result = extractFromSource('BaseSyntax.qml', code);
+
+    const primaryButton = result.nodes.find(
+      (n) => n.kind === 'component' && n.name === 'PrimaryButton'
+    );
+    const label = result.nodes.find((n) => n.kind === 'property' && n.name === 'label');
+    const textComponent = result.nodes.find(
+      (n) => n.kind === 'component' && n.name.startsWith('Text@')
+    );
+    const labelText = result.nodes.find((n) => n.kind === 'variable' && n.name === 'labelText');
+
+    expect(result.nodes.some((n) => n.kind === 'import' && n.name === 'QtQuick.Layouts')).toBe(true);
+    expect(result.nodes.some((n) => n.kind === 'import' && n.name === 'utils.js')).toBe(true);
+    expect(result.nodes.some((n) => n.kind === 'component' && n.name === 'PrimaryButton')).toBe(true);
+    expect(result.nodes.some((n) => n.kind === 'property' && n.name === 'label')).toBe(true);
+    expect(result.nodes.some((n) => n.kind === 'property' && n.name === 'items')).toBe(true);
+    expect(result.nodes.some((n) => n.kind === 'component' && n.name === 'actionButton')).toBe(true);
+    expect(result.nodes.some((n) => n.kind === 'component' && n.name.startsWith('State@'))).toBe(true);
+    expect(result.nodes.some((n) => n.kind === 'component' && n.name.startsWith('Transition@'))).toBe(true);
+    expect(result.unresolvedReferences.some((r) => r.referenceName === 'PrimaryButton')).toBe(true);
+    expect(result.unresolvedReferences.some((r) => r.referenceName === 'labelText.text')).toBe(true);
+    expect(result.unresolvedReferences.some((r) => r.referenceName === 'Utils.format')).toBe(true);
+    expect(primaryButton).toBeDefined();
+    expect(label).toBeDefined();
+    expect(textComponent).toBeDefined();
+    expect(labelText).toBeDefined();
+    expect(
+      result.edges.some(
+        (edge) =>
+          edge.kind === 'contains' && edge.source === primaryButton!.id && edge.target === label!.id
+      )
+    ).toBe(true);
+    expect(
+      result.edges.some(
+        (edge) =>
+          edge.kind === 'contains' &&
+          edge.source === primaryButton!.id &&
+          edge.target === textComponent!.id
+      )
+    ).toBe(true);
+    expect(
+      result.edges.some(
+        (edge) =>
+          edge.kind === 'contains' &&
+          edge.source === textComponent!.id &&
+          edge.target === labelText!.id
+      )
+    ).toBe(true);
+    expect(
+      result.nodes.some((n) => n.kind === 'component' && n.name.startsWith('Rectangle@'))
+    ).toBe(false);
+  });
+
+  it('should not recover additional base syntax inline components without an object body', () => {
+    const result = extractFromSource(
+      'IncompleteInlineComponent.qml',
+      'component PrimaryButton : Rectangle'
+    );
+
+    expect(
+      result.nodes.some((n) => n.kind === 'component' && n.name === 'PrimaryButton')
+    ).toBe(false);
+  });
+
+  it('should preserve object-valued properties and handlers under their owning symbols', () => {
+    const result = extractFromSource(
+      'ObjectValues.qml',
+      [
+        'import QtQuick',
+        '',
+        'Item {',
+        '  id: root',
+        '  property bool online: true',
+        '  property var child: QtObject { id: childObj }',
+        '  onAccepted: QtObject { id: temp }',
+        '  function onlineStatus() {}',
+        '}',
+      ].join('\n')
+    );
+
+    expect(result.errors).toEqual([]);
+
+    const propertyOnline = result.nodes.find(
+      (node) => node.kind === 'property' && node.name === 'online'
+    );
+    const propertyChild = result.nodes.find(
+      (node) => node.kind === 'property' && node.name === 'child'
+    );
+    const onlineMethod = result.nodes.find((node) => node.kind === 'method' && node.name === 'online');
+    const onlineStatusFunction = result.nodes.find(
+      (node) => node.kind === 'function' && node.name === 'onlineStatus'
+    );
+    const onlineStatusMethod = result.nodes.find(
+      (node) => node.kind === 'method' && node.name === 'onlineStatus'
+    );
+    const acceptedHandler = result.nodes.find(
+      (node) => node.kind === 'method' && node.name === 'onAccepted'
+    );
+    const childObj = result.nodes.find(
+      (node) => node.kind === 'component' && node.name === 'childObj'
+    );
+    const temp = result.nodes.find((node) => node.kind === 'component' && node.name === 'temp');
+
+    expect(propertyOnline).toBeDefined();
+    expect(propertyChild).toBeDefined();
+    expect(onlineMethod).toBeUndefined();
+    expect(onlineStatusFunction).toBeDefined();
+    expect(onlineStatusMethod).toBeUndefined();
+    expect(acceptedHandler).toBeDefined();
+    expect(childObj).toBeDefined();
+    expect(temp).toBeDefined();
+    expect(
+      result.edges.some(
+        (edge) =>
+          edge.kind === 'contains' &&
+          edge.source === propertyChild!.id &&
+          edge.target === childObj!.id
+      )
+    ).toBe(true);
+    expect(
+      result.edges.some(
+        (edge) =>
+          edge.kind === 'contains' &&
+          edge.source === acceptedHandler!.id &&
+          edge.target === temp!.id
+      )
+    ).toBe(true);
   });
 });
 
